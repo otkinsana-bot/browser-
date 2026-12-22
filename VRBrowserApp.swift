@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import CoreMotion
 import SceneKit
+import GameController
 
 @main
 struct VRBrowserApp: App {
@@ -32,27 +33,96 @@ struct StartView: View {
 @MainActor
 final class VRModel: ObservableObject {
     static let size = CGSize(width: 800, height: 500)
-    let buttons = ["Назад", "Домой", "Вверх", "Вниз", "Центр", "Экран"]
-    let web = WKWebView(frame: CGRect(origin: .zero, size: VRModel.size))
+    let buttons = ["Назад", "Домой", "Вверх", "Вниз", "Плей", "Центр", "Экран"]
+    let web = VRModel.makeWeb()      // левый глаз и звук
+    let web2 = VRModel.makeWeb()     // правый глаз, без звука
+    private var ticks = 0
+    private var copied: URL?
     let world = World()
     private let motion = CMMotionManager()
     private let home: URL
     private var timer: Timer?
-    private var busy = false
     private var anchor = CGPoint.zero
     private var fired = false
 
-    @Published var image = UIImage()
     @Published var offset = CGSize.zero
     @Published var progress = 0.0
     @Published var vr = true
+    @Published var zoom: CGFloat = 1
+    @Published var ipd: CGFloat = 0
+    @Published var status = "--"
+    private var dark = false
+    private var padA = false
+    private var padB = false
 
     init(address: String) {
         let text = address.contains("://") ? address : "https://" + address
         home = URL(string: text) ?? URL(string: "https://www.google.com")!
     }
 
-    var gaze: CGPoint { CGPoint(x: 400 - offset.width, y: 295 - offset.height) }
+    var gaze: CGPoint { CGPoint(x: 400 - offset.width / zoom, y: 295 - offset.height / zoom) }
+
+    static func makeWeb() -> WKWebView {
+        let c = WKWebViewConfiguration()
+        c.allowsInlineMediaPlayback = true              // видео внутри страницы, а не в плеере iOS
+        c.mediaTypesRequiringUserActionForPlayback = []
+        c.allowsPictureInPictureMediaPlayback = false
+        c.userContentController.addUserScript(WKUserScript(source: """
+            new MutationObserver(function(){
+              document.querySelectorAll('video').forEach(function(v){ v.setAttribute('playsinline','') })
+            }).observe(document, {childList:true, subtree:true});
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        return WKWebView(frame: CGRect(origin: .zero, size: VRModel.size), configuration: c)
+    }
+
+    // правая копия повторяет левую: адрес, прокрутку и время видео
+    private func sync() {
+        if let url = web.url, url != copied { copied = url; web2.load(URLRequest(url: url)) }
+        web2.scrollView.contentOffset = web.scrollView.contentOffset
+        ticks += 1
+        if ticks % 20 == 1 {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            let time = Date().formatted(date: .omitted, time: .shortened)
+            status = "\(time) \(Int(max(0, UIDevice.current.batteryLevel) * 100))%"
+        }
+        if ticks % 10 == 5 { applyTheme() }
+        guard ticks % 10 == 0 else { return }
+        web.evaluateJavaScript("(function(){var v=document.querySelector('video');return v?[v.paused?1:0,v.currentTime]:null})()") { [weak self] result, _ in
+            guard let a = result as? [Double], a.count == 2 else { return }
+            self?.web2.evaluateJavaScript("""
+            var v = document.querySelector('video');
+            if (v) { v.muted = true;
+              if (\(a[0]) == 1) v.pause(); else v.play();
+              if (Math.abs(v.currentTime - \(a[1])) > 0.3) v.currentTime = \(a[1]); }
+            """)
+        }
+    }
+
+    private func applyTheme() {
+        let css = dark ? "html{filter:invert(1) hue-rotate(180deg);background:#fff} img,video{filter:invert(1) hue-rotate(180deg)}" : ""
+        let js = """
+        var s = document.getElementById('vrdark');
+        if (!s) { s = document.createElement('style'); s.id = 'vrdark'; document.documentElement.appendChild(s); }
+        s.textContent = '\(css)';
+        """
+        web.evaluateJavaScript(js)
+        web2.evaluateJavaScript(js)
+    }
+
+    // Bluetooth-геймпад: левый стик скролл, правый двигает экран, A клик, B назад, Y центр
+    private func gamepad() {
+        guard let pad = GCController.controllers().first?.extendedGamepad else { return }
+        let scroll = Double(pad.leftThumbstick.yAxis.value)
+        if abs(scroll) > 0.15 { web.evaluateJavaScript("window.scrollBy(0, \(-scroll * 40))") }
+        let x = Double(pad.rightThumbstick.xAxis.value), y = Double(pad.rightThumbstick.yAxis.value)
+        if abs(x) > 0.15 { offset.width -= x * 20 }
+        if abs(y) > 0.15 { offset.height += y * 20 }
+        if pad.buttonA.isPressed && !padA { click(gaze) }
+        if pad.buttonB.isPressed && !padB { web.goBack() }
+        if pad.buttonY.isPressed { offset = .zero }
+        padA = pad.buttonA.isPressed
+        padB = pad.buttonB.isPressed
+    }
 
     func start() {
         UIApplication.shared.isIdleTimerDisabled = true
@@ -79,13 +149,8 @@ final class VRModel: ObservableObject {
 
     private func tick() {
         guard vr else { progress = 0; fired = true; return }
-        if !busy {
-            busy = true
-            web.takeSnapshot(with: nil) { [weak self] img, _ in
-                if let img { self?.image = img }
-                self?.busy = false
-            }
-        }
+        sync()
+        gamepad()
         // Клик взглядом: смотри в одну точку 1,5 секунды
         let p = gaze
         if hypot(p.x - anchor.x, p.y - anchor.y) > 30 {
@@ -97,36 +162,59 @@ final class VRModel: ObservableObject {
     }
 
     private func click(_ p: CGPoint) {
-        guard p.x >= 0, p.x <= 800, p.y >= 0, p.y <= 590 else { return }
+        guard p.x >= 0, p.x <= 800, p.y >= 0, p.y <= 680 else { return }
         if p.y <= 500 {
-            web.evaluateJavaScript("""
+            let js = """
             var e = document.elementFromPoint(\(p.x / 800) * innerWidth, \(p.y / 500) * innerHeight);
             if (e) { e.focus(); e.click(); }
-            """)
+            """
+            web.evaluateJavaScript(js)
+            web2.evaluateJavaScript(js)
             return
         }
-        switch min(5, Int(p.x / (800.0 / 6))) {
+        let cell = min(6, Int(p.x / (800.0 / 7)))
+        if p.y > 590 {
+            switch cell {
+            case 0: zoom = max(0.6, zoom - 0.1)
+            case 1: zoom = min(1.6, zoom + 0.1)
+            case 2: ipd = max(-30, ipd - 4)
+            case 3: ipd = min(30, ipd + 4)
+            case 4: dark.toggle(); applyTheme()
+            case 5: world.decor.isHidden.toggle()
+            default: break
+            }
+            return
+        }
+        switch cell {
         case 0: web.goBack()
         case 1: web.load(URLRequest(url: home))
         case 2: web.evaluateJavaScript("window.scrollBy(0, -300)")
         case 3: web.evaluateJavaScript("window.scrollBy(0, 300)")
-        case 4: offset = .zero
+        case 4: web.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.muted=false; v.paused?v.play():v.pause()}")
+        case 5: offset = .zero
         default: vr = false
         }
     }
 }
 
 final class Box: UIView {
+    var fixed = false   // в VR страница 800x500, уменьшенная под размер окна
     override func layoutSubviews() {
         super.layoutSubviews()
-        subviews.first?.frame = bounds
+        guard let web = subviews.first else { return }
+        web.transform = .identity
+        web.bounds = CGRect(origin: .zero, size: fixed ? VRModel.size : bounds.size)
+        web.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if fixed { web.transform = CGAffineTransform(scaleX: bounds.width / 800, y: bounds.width / 800) }
     }
 }
 
 struct WebHost: UIViewRepresentable {
     let web: WKWebView
+    var fixed = false
     func makeUIView(context: Context) -> Box {
         let box = Box()
+        box.fixed = fixed
         box.addSubview(web)
         return box
     }
@@ -138,17 +226,12 @@ struct VRView: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            // в VR страница скрыта под чёрным фоном, в режиме экрана открыта на весь дисплей
-            WebHost(web: model.web)
-                .frame(width: model.vr ? 800 : nil, height: model.vr ? 500 : nil)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
             if model.vr {
                 Color.black.ignoresSafeArea()
                 GeometryReader { geo in
                     HStack(spacing: 0) {
-                        eye(model.world.left, width: geo.size.width / 2, height: geo.size.height)
-                        eye(model.world.right, width: geo.size.width / 2, height: geo.size.height)
+                        eye(model.world.left, web: model.web, width: geo.size.width / 2, height: geo.size.height)
+                        eye(model.world.right, web: model.web2, width: geo.size.width / 2, height: geo.size.height)
                     }
                 }
                 .contentShape(Rectangle())
@@ -156,6 +239,7 @@ struct VRView: View {
                 .onLongPressGesture { model.vr = false }
                 .ignoresSafeArea()
             } else {
+                WebHost(web: model.web)
                 HStack {
                     Button("Назад") { model.web.goBack() }
                     Button("VR") { model.offset = .zero; model.vr = true }
@@ -168,32 +252,48 @@ struct VRView: View {
         .onAppear { model.start() }
     }
 
-    func eye(_ camera: SCNNode, width: CGFloat, height: CGFloat) -> some View {
+    func row(_ names: [String]) -> some View {
+        HStack(spacing: 0) {
+            ForEach(names, id: \.self) { name in
+                Text(name).font(.system(size: 28, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .frame(width: 800.0 / 7, height: 90)
+                    .background(Color(white: 0.2))
+                    .border(Color.gray)
+            }
+        }
+        .foregroundColor(.white)
+        .frame(width: 800, height: 90)
+    }
+
+    func eye(_ camera: SCNNode, web: WKWebView, width: CGFloat, height: CGFloat) -> some View {
         let scale = width * 0.9 / 800
+        let s = scale * model.zoom
+        let side: CGFloat = camera === model.world.left ? -1 : 1
         return ZStack {
             SceneView(scene: model.world.scene, pointOfView: camera, options: [.rendersContinuously])
                 .allowsHitTesting(false)
                 .onAppear { camera.camera?.fieldOfView = 2 * atan(height / (1200 * scale)) * 180 / .pi }
 
-            VStack(spacing: 0) {
-                Image(uiImage: model.image).resizable().frame(width: 800, height: 500)
-                HStack(spacing: 0) {
-                    ForEach(model.buttons, id: \.self) { name in
-                        Text(name).font(.system(size: 30, weight: .bold))
-                            .frame(width: 800.0 / 6, height: 90)
-                            .background(Color(white: 0.2))
-                            .border(Color.gray)
-                    }
-                }
-            }
-            .foregroundColor(.white)
-            .scaleEffect(scale)
-            .offset(x: model.offset.width * scale, y: model.offset.height * scale)
+            row(model.buttons)
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale + 250 * s)
+
+            row(["Меньше", "Больше", "Глаза−", "Глаза+", "Тема", "Фон", model.status])
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale + 340 * s)
+
+            // касания отключены: в VR кликаем взглядом
+            WebHost(web: web, fixed: true)
+                .frame(width: 800 * s, height: 500 * s)
+                .allowsHitTesting(false)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
 
             Circle().fill(Color.cyan).frame(width: 8, height: 8)
             Circle().trim(from: 0, to: model.progress)
                 .stroke(Color.cyan, lineWidth: 3).frame(width: 24, height: 24)
         }
+        .offset(x: side * model.ipd)
         .frame(width: width, height: height)
         .clipped()
     }
@@ -206,6 +306,7 @@ final class World {
     let right = SCNNode()
     private let head = SCNNode()
     private let neck = SCNNode()
+    let decor = SCNNode()
 
     init() {
         scene.background.contents = UIColor(red: 0.02, green: 0.03, blue: 0.1, alpha: 1)
@@ -216,6 +317,7 @@ final class World {
             neck.addChildNode(camera)
         }
         head.addChildNode(neck)
+        scene.rootNode.addChildNode(decor)
         scene.rootNode.addChildNode(head)
 
         // сетка на полу
@@ -242,7 +344,7 @@ final class World {
         shape.firstMaterial?.lightingModel = .constant
         let node = SCNNode(geometry: shape)
         node.position = SCNVector3(x, y, z)
-        scene.rootNode.addChildNode(node)
+        decor.addChildNode(node)
     }
 
     func look(yaw: Double, pitch: Double) {
