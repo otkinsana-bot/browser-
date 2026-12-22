@@ -1,0 +1,43 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Project
+        run: |
+          brew install xcodegen
+          cat > project.yml <<'EOF'
+          name: VRBrowser
+          options:
+            bundleIdPrefix: com.example
+          targets:
+            VRBrowser:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [VRBrowserApp.swift]
+              settings:
+                SWIFT_VERSION: "5.0"
+                TARGETED_DEVICE_FAMILY: "1"
+              info:
+                path: Info.plist
+                properties:
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeRight]
+          EOF
+          xcodegen
+      - name: Build
+        run: |
+          xcodebuild -project VRBrowser.xcodeproj -scheme VRBrowser -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/VRBrowser.app Payload/
+          zip -r VRBrowser.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRBrowser
+          path: VRBrowser.ipa
