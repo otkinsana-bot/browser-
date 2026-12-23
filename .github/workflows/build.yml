@@ -26,8 +26,8 @@ jobs:
                 path: Info.plist
                 properties:
                   UILaunchScreen: {}
+                  NSCameraUsageDescription: "Показывать комнату вокруг экрана"
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeRight]
-                  NSCameraUsageDescription: "Используется для режима прозрачности (Passthrough) в VR"
           EOF
           xcodegen
       - name: Build
