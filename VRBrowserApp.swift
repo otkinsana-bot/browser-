@@ -583,7 +583,7 @@ struct VRView: View {
                 .offset(x: model.offset.width * scale, y: model.offset.height * scale + 35 * s)
             }
 
-            if model.game {
+            if model.game > 0 {
                 ForEach(model.balloons.indices, id: \.self) { i in
                     RoundedRectangle(cornerRadius: model.game == 1 ? 35 * s : 4)
                         .fill(model.game == 1 ? Color.pink : Color.green)
