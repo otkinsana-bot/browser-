@@ -1,0 +1,787 @@
+import SwiftUI
+import WebKit
+import CoreMotion
+import SceneKit
+import GameController
+import AVFoundation
+import Vision
+import AudioToolbox
+
+@main
+struct VRBrowserApp: App {
+    var body: some Scene { WindowGroup { StartView() } }
+}
+
+struct StartView: View {
+    @AppStorage("address") private var address = "https://www.google.com"
+    @State private var started = false
+
+    var body: some View {
+        if started {
+            VRView(model: VRModel(address: address))
+        } else {
+            VStack(spacing: 20) {
+                Text("VR Браузер").font(.largeTitle)
+                TextField("Адрес сайта", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                Button("Старт (вставь телефон в бокс)") { started = true }
+                    .buttonStyle(.borderedProminent)
+            }.padding(40)
+        }
+    }
+}
+
+struct Item { var x: CGFloat; var y: CGFloat; var age = 0 }
+
+@MainActor
+final class VRModel: ObservableObject {
+    static let size = CGSize(width: 800, height: 500)
+    let buttons = ["Назад", "Домой", "Вверх", "Вниз", "Плей", "Центр", "Экран"]
+    let web = VRModel.makeWeb()      // левый глаз и звук
+    let web2 = VRModel.makeWeb()     // правый глаз, без звука
+    private var ticks = 0
+    private var copied: URL?
+    let world = World()
+    private let motion = CMMotionManager()
+    private let home: URL
+    private var timer: Timer?
+    private var anchor = CGPoint.zero
+    private var fired = false
+
+    @Published var offset = CGSize.zero
+    @Published var progress = 0.0
+    @Published var vr = true
+    @Published var zoom: CGFloat = 1
+    @Published var ipd: CGFloat = 0
+    @Published var status = "--"
+    private var dark = false
+    let side = VRModel.makeWeb()    // боковое окно, левый глаз
+    let side2 = VRModel.makeWeb()   // боковое окно, правый глаз
+    @Published var sideOn = false
+    @Published var mode3D = 0       // 0 выкл, 1 SBS, 2 Over-Under
+    private var camera = false
+    private var handsOn = false
+    private var pinched = false
+    private let tracker = HandTracker()
+    private var palm = 0
+    @Published var sideX: CGFloat = 850
+    @Published var theme = 0
+    @Published var game = 0            // 1 шарики, 2 кубы
+    @Published var list: [String]?     // история или закладки
+    @Published var help = !UserDefaults.standard.bool(forKey: "helped")
+    private var lastSpread: CGFloat?
+    @Published var balloons: [Item] = []
+    @Published var score = 0
+    @Published var hand: CGSize?    // палец относительно центра взгляда
+    var pointer: CGPoint { CGPoint(x: gaze.x + (hand?.width ?? 0), y: gaze.y + (hand?.height ?? 0)) }
+    @Published var menu = false
+    @Published var keys = false
+    @Published var russian = true
+    @Published var typed = ""
+    @Published var cinema = false
+    let tiles = ["YouTube", "Google", "Twitch", "Википедия", "Сохранить сайт", "Закладки", "Шарики", "Закрыть", "История", "Кубы", "Помощь", "Назад"]
+    // кнопка под курсором (для подсветки)
+    var target: CGRect? {
+        let p = pointer
+        guard p.x >= 0, p.x < 800, p.y >= 0 else { return nil }
+        func cell(_ count: Int, _ top: CGFloat, _ h: CGFloat) -> CGRect {
+            let w = 800 / CGFloat(count)
+            return CGRect(x: floor(p.x / w) * w, y: top, width: w, height: h)
+        }
+        if help { return p.y >= 400 && p.y < 500 ? cell(1, 400, 100) : nil }
+        if list != nil && p.y < 500 { return cell(1, floor(p.y / (500.0 / 6)) * 500 / 6, 500.0 / 6) }
+        if menu && p.y < 500 { return cell(4, floor(p.y / (500.0 / 3)) * 500 / 3, 500.0 / 3) }
+        if keys && p.y >= 200 && p.y < 500 {
+            let i = min(3, Int((p.y - 200) / 75))
+            return cell(keyRows[i].count, 200 + CGFloat(i) * 75, 75)
+        }
+        if showBar && p.y >= 500 && p.y < 770 { return cell(7, 500 + floor((p.y - 500) / 90) * 90, 90) }
+        return nil
+    }
+    var keyRows: [[String]] {
+        let letters = russian ? ["йцукенгшщзх", "фывапролджэ", "ячсмитьбюъ"] : ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        return letters.map { $0.map(String.init) } + [["RU/EN", "Пробел", "Стереть", "Найти"]]
+    }
+    var showBar: Bool { !cinema && !keys && pointer.y > 470 || pointer.y > 560 }
+    private var volume: NSKeyValueObservation?
+    private var padA = false
+    private var padB = false
+
+    init(address: String) {
+        let text = address.contains("://") ? address : "https://" + address
+        home = URL(string: text) ?? URL(string: "https://www.google.com")!
+        let d = UserDefaults.standard
+        zoom = d.object(forKey: "zoom") as? Double ?? 1
+        ipd = d.object(forKey: "ipd") as? Double ?? 0
+        dark = d.bool(forKey: "dark")
+    }
+
+    var gaze: CGPoint { CGPoint(x: 400 - offset.width / zoom, y: 295 - offset.height / zoom) }
+
+    static func makeWeb() -> WKWebView {
+        let c = WKWebViewConfiguration()
+        c.allowsInlineMediaPlayback = true              // видео внутри страницы, а не в плеере iOS
+        c.mediaTypesRequiringUserActionForPlayback = []
+        c.allowsPictureInPictureMediaPlayback = false
+        c.userContentController.addUserScript(WKUserScript(source: """
+            new MutationObserver(function(){
+              document.querySelectorAll('video').forEach(function(v){ v.setAttribute('playsinline','') })
+            }).observe(document, {childList:true, subtree:true});
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        return WKWebView(frame: CGRect(origin: .zero, size: VRModel.size), configuration: c)
+    }
+
+    // правая копия повторяет левую: адрес, прокрутку и время видео
+    private func sync() {
+        if let url = web.url, url != copied { copied = url; web2.load(URLRequest(url: url)) }
+        web2.scrollView.contentOffset = web.scrollView.contentOffset
+        ticks += 1
+        if ticks % 20 == 1 {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            let time = Date().formatted(date: .omitted, time: .shortened)
+            status = "\(time) \(Int(max(0, UIDevice.current.batteryLevel) * 100))%"
+        }
+        if ticks % 10 == 5 { applyTheme() }
+        if ticks % 40 == 0 { save() }
+        guard ticks % 10 == 0 else { return }
+        web.evaluateJavaScript("(function(){var v=document.querySelector('video');return v?[v.paused?1:0,v.currentTime]:null})()") { [weak self] result, _ in
+            guard let a = result as? [Double], a.count == 2 else { return }
+            self?.web2.evaluateJavaScript("""
+            var v = document.querySelector('video');
+            if (v) { v.muted = true;
+              if (\(a[0]) == 1) v.pause(); else v.play();
+              if (Math.abs(v.currentTime - \(a[1])) > 0.3) v.currentTime = \(a[1]); }
+            """)
+        }
+    }
+
+    private func save() {
+        let d = UserDefaults.standard
+        d.set(Double(cinema ? 1 : zoom), forKey: "zoom")
+        d.set(Double(ipd), forKey: "ipd")
+        d.set(dark, forKey: "dark")
+        if let url = web.url { d.set(url.absoluteString, forKey: "address") }
+        remember("history")
+    }
+
+    private func open(_ address: String) {
+        if let url = URL(string: address) { web.load(URLRequest(url: url)) }
+    }
+
+    private func remember(_ key: String) {
+        guard let url = web.url?.absoluteString else { return }
+        var all = UserDefaults.standard.stringArray(forKey: key) ?? []
+        if all.first == url { return }
+        all.removeAll { $0 == url }
+        all.insert(url, at: 0)
+        UserDefaults.standard.set(Array(all.prefix(5)), forKey: key)
+    }
+
+    private func tile(_ i: Int) {
+        menu = false
+        switch i {
+        case 0: open("https://m.youtube.com")
+        case 1: open("https://www.google.com")
+        case 2: open("https://m.twitch.tv")
+        case 3: open("https://ru.wikipedia.org")
+        case 6: game = game == 1 ? 0 : 1; score = 0; balloons = []
+        case 9: game = game == 2 ? 0 : 2; score = 0; balloons = []
+        case 8: list = UserDefaults.standard.stringArray(forKey: "history") ?? []
+        case 10: help = true
+        case 11: web.goBack()
+        case 7: break
+        case 4: remember("marks")
+        case 5: list = UserDefaults.standard.stringArray(forKey: "marks") ?? []
+        default: break
+        }
+    }
+
+    private func press(_ key: String) {
+        switch key {
+        case "RU/EN": russian.toggle()
+        case "Пробел": typed += " "
+        case "Стереть": if !typed.isEmpty { typed.removeLast() }
+        case "Найти":
+            var c = URLComponents(string: "https://www.google.com/search")!
+            c.queryItems = [URLQueryItem(name: "q", value: typed)]
+            if let url = c.url { web.load(URLRequest(url: url)) }
+            typed = ""; keys = false
+        default: typed += key
+        }
+    }
+
+    private func applyTheme() {
+        let css = dark ? "html{filter:invert(1) hue-rotate(180deg);background:#fff} img,video{filter:invert(1) hue-rotate(180deg)}" : ""
+        let js = """
+        var s = document.getElementById('vrdark');
+        if (!s) { s = document.createElement('style'); s.id = 'vrdark'; document.documentElement.appendChild(s); }
+        s.textContent = '\(css)';
+        """
+        web.evaluateJavaScript(js)
+        web2.evaluateJavaScript(js)
+        side.evaluateJavaScript(js)
+        side2.evaluateJavaScript(js + "document.querySelectorAll('video').forEach(function(v){v.muted=true});")
+        apply3D(web, right: false)
+        apply3D(web2, right: true)
+    }
+
+    // 3D: каждому глазу своя половина кадра, растянутая на всё видео
+    private func apply3D(_ view: WKWebView, right: Bool) {
+        var clip = "", move = "", origin = ""
+        if mode3D == 1 {
+            clip = right ? "inset(0 0 0 50%)" : "inset(0 50% 0 0)"
+            move = "scaleX(2)"; origin = right ? "right center" : "left center"
+        } else if mode3D == 2 {
+            clip = right ? "inset(50% 0 0 0)" : "inset(0 0 50% 0)"
+            move = "scaleY(2)"; origin = right ? "center bottom" : "center top"
+        }
+        view.evaluateJavaScript("document.querySelectorAll('video').forEach(function(v){v.style.clipPath='\(clip)';v.style.transform='\(move)';v.style.transformOrigin='\(origin)'})")
+    }
+
+    private func toggleCamera() {
+        camera.toggle()
+        world.decor.isHidden = camera
+        if !camera { world.set(theme) }
+        updateTracker()
+    }
+
+    private func updateTracker() {
+        tracker.wantImage = camera
+        tracker.onFrame = { [weak self] tip, pinch, fingers, spread, image in
+            Task { @MainActor in self?.handle(tip, pinch, fingers, spread, image) }
+        }
+        if camera || handsOn { tracker.start() } else { tracker.stop() }
+        if !handsOn { hand = nil }
+    }
+
+    private func handle(_ tip: CGPoint?, _ pinch: Bool, _ fingers: Int, _ spread: CGFloat?, _ image: CGImage?) {
+        if camera, let image { world.scene.background.contents = image }
+        guard handsOn, vr, let tip else { hand = nil; pinched = false; return }
+        // щипок двумя руками: развести = увеличить окно
+        if let spread {
+            if let last = lastSpread, last > 0.05 { zoom = max(0.6, min(1.6, zoom * spread / last)) }
+            lastSpread = spread
+            pinched = true
+            return
+        }
+        lastSpread = nil
+        let target = CGSize(width: (tip.x - 0.5) * 1400, height: (0.5 - tip.y) * 1100)
+        let old = hand ?? target   // сглаживание дрожания
+        hand = CGSize(width: old.width * 0.6 + target.width * 0.4, height: old.height * 0.6 + target.height * 0.4)
+        let dx = (hand!.width - old.width) * zoom, dy = (hand!.height - old.height) * zoom
+        // кулак тащит окно
+        if fingers == 0 && !pinch {
+            if sideOn && pointer.x >= sideX { sideX = max(820, min(1600, sideX + dx * 2)) }
+            else { offset.width += dx * 2; offset.height += dy * 2 }
+        }
+        // два пальца вверх-вниз листают страницу
+        if fingers == 2 { web.evaluateJavaScript("window.scrollBy(0, \(-dy * 4))") }
+        // раскрытая ладонь открывает меню (держать секунду)
+        palm = fingers == 4 && !pinch ? palm + 1 : 0
+        if palm == 20 { menu.toggle(); keys = false }
+        // во время щипка палец смещается, поэтому жмём один раз
+        if pinch && !pinched { click(pointer) }
+        pinched = pinch
+    }
+
+    // Bluetooth-геймпад: левый стик скролл, правый двигает экран, A клик, B назад, Y центр
+    private func gamepad() {
+        guard let pad = GCController.controllers().first?.extendedGamepad else { return }
+        let scroll = Double(pad.leftThumbstick.yAxis.value)
+        if abs(scroll) > 0.15 { web.evaluateJavaScript("window.scrollBy(0, \(-scroll * 40))") }
+        let x = Double(pad.rightThumbstick.xAxis.value), y = Double(pad.rightThumbstick.yAxis.value)
+        if abs(x) > 0.15 { offset.width -= x * 20 }
+        if abs(y) > 0.15 { offset.height += y * 20 }
+        if pad.buttonA.isPressed && !padA { click(gaze) }
+        if pad.buttonB.isPressed && !padB { web.goBack() }
+        if pad.buttonY.isPressed { offset = .zero }
+        padA = pad.buttonA.isPressed
+        padB = pad.buttonB.isPressed
+    }
+
+    func start() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        web.load(URLRequest(url: home))
+        // кнопки громкости = клик взглядом
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, options: .mixWithOthers)
+        try? audio.setActive(true)
+        volume = audio.observe(\.outputVolume) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.vr else { return }
+                self.click(self.gaze)
+            }
+        }
+        motion.deviceMotionUpdateInterval = 1.0 / 60
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let r = data?.rotationRate else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                let k = 600.0 / 60   // чувствительность
+                var x = self.offset.width + r.x * k
+                let half = 600 * Double.pi   // полный круг 360°
+                if x > half { x -= 2 * half }
+                if x < -half { x += 2 * half }
+                self.offset.width = x
+                self.offset.height = min(800, max(-800, self.offset.height - r.y * k))
+                self.world.look(yaw: self.offset.width / 600, pitch: self.offset.height / 600)
+            }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func tick() {
+        guard vr else { progress = 0; fired = true; return }
+        sync()
+        if game > 0 {
+            balloons = balloons.map { Item(x: $0.x, y: game == 1 ? $0.y - 6 : $0.y, age: $0.age + 1) }
+                .filter { $0.y > 0 && (game == 1 || $0.age < 60) }
+            if balloons.count < (game == 1 ? 4 : 2) && Int.random(in: 0..<12) == 0 {
+                balloons.append(Item(x: .random(in: 60...740), y: game == 1 ? 500 : .random(in: 60...440)))
+            }
+            let before = balloons.count
+            let aim = pointer
+            balloons.removeAll { hypot($0.x - aim.x, $0.y - aim.y) < 50 }
+            if balloons.count < before { score += before - balloons.count; AudioServicesPlaySystemSound(1104) }
+        }
+        if hand != nil { progress = 0; return }
+        // Клик взглядом: смотри в одну точку 1,5 секунды
+        let p = gaze
+        if hypot(p.x - anchor.x, p.y - anchor.y) > 30 {
+            anchor = p; progress = 0; fired = false
+        } else if !fired {
+            progress += 0.05 / 1.5
+            if progress >= 1 { click(p); fired = true; progress = 0 }
+        }
+    }
+
+    private func click(_ p: CGPoint) {
+        AudioServicesPlaySystemSound(1104)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if sideOn && p.x >= sideX && p.x <= sideX + 800 && p.y >= 0 && p.y <= 500 {
+            let js = "var e=document.elementFromPoint(\((p.x - sideX) / 800)*innerWidth, \(p.y / 500)*innerHeight); if(e){e.focus();e.click();}"
+            side.evaluateJavaScript(js)
+            side2.evaluateJavaScript(js)
+            return
+        }
+        guard p.x >= 0, p.x <= 800, p.y >= 0, p.y <= 770 else { return }
+        if help {
+            if p.y > 400 && p.y <= 500 { help = false; UserDefaults.standard.set(true, forKey: "helped") }
+            return
+        }
+        if let items = list, p.y <= 500 {
+            let i = Int(p.y / (500.0 / 6))
+            if i < items.count { open(items[i]) }
+            if i < items.count || i >= 5 { list = nil }
+            return
+        }
+        if menu && p.y <= 500 {
+            tile(min(11, Int(p.y / (500.0 / 3)) * 4 + Int(p.x / 200)))
+            return
+        }
+        if keys && p.y >= 160 && p.y <= 500 {
+            if p.y >= 200 {
+                let r = keyRows[min(3, Int((p.y - 200) / 75))]
+                press(r[min(r.count - 1, Int(p.x / (800 / CGFloat(r.count))))])
+            }
+            return
+        }
+        if p.y > 500 && !showBar { return }
+        if p.y <= 500 {
+            let js = """
+            var e = document.elementFromPoint(\(p.x / 800) * innerWidth, \(p.y / 500) * innerHeight);
+            if (e) { e.focus(); e.click(); }
+            """
+            web.evaluateJavaScript(js)
+            web2.evaluateJavaScript(js)
+            return
+        }
+        let cell = min(6, Int(p.x / (800.0 / 7)))
+        if p.y > 680 {
+            switch cell {
+            case 0: mode3D = (mode3D + 1) % 3; applyTheme()
+            case 1: toggleCamera()
+            case 2:
+                sideOn.toggle()
+                if sideOn, let url = web.url {
+                    side.load(URLRequest(url: url))
+                    side2.load(URLRequest(url: url))
+                } else {
+                    side.loadHTMLString("", baseURL: nil)
+                    side2.loadHTMLString("", baseURL: nil)
+                }
+            case 3: menu.toggle(); keys = false
+            case 4: keys.toggle(); menu = false
+            case 6: handsOn.toggle(); updateTracker()
+            case 5:
+                cinema.toggle()
+                zoom = cinema ? 1.6 : 1
+                if !camera { world.decor.isHidden = cinema }
+            default: break
+            }
+            return
+        }
+        if p.y > 590 {
+            switch cell {
+            case 0: zoom = max(0.6, zoom - 0.1)
+            case 1: zoom = min(1.6, zoom + 0.1)
+            case 2: ipd = max(-30, ipd - 4)
+            case 3: ipd = min(30, ipd + 4)
+            case 4: dark.toggle(); applyTheme()
+            case 5: theme = (theme + 1) % 4; world.set(theme)
+            default: break
+            }
+            return
+        }
+        switch cell {
+        case 0: web.goBack()
+        case 1: web.load(URLRequest(url: home))
+        case 2: web.evaluateJavaScript("window.scrollBy(0, -300)")
+        case 3: web.evaluateJavaScript("window.scrollBy(0, 300)")
+        case 4: web.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.muted=false; v.paused?v.play():v.pause()}")
+        case 5: offset = .zero
+        default: vr = false
+        }
+    }
+}
+
+final class Box: UIView {
+    var fixed = false   // в VR страница 800x500, уменьшенная под размер окна
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let web = subviews.first else { return }
+        web.transform = .identity
+        web.bounds = CGRect(origin: .zero, size: fixed ? VRModel.size : bounds.size)
+        web.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if fixed { web.transform = CGAffineTransform(scaleX: bounds.width / 800, y: bounds.width / 800) }
+    }
+}
+
+struct WebHost: UIViewRepresentable {
+    let web: WKWebView
+    var fixed = false
+    func makeUIView(context: Context) -> Box {
+        let box = Box()
+        box.fixed = fixed
+        box.addSubview(web)
+        return box
+    }
+    func updateUIView(_ view: Box, context: Context) {}
+}
+
+struct VRView: View {
+    @StateObject var model: VRModel
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if model.vr {
+                Color.black.ignoresSafeArea()
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        eye(model.world.left, web: model.web, width: geo.size.width / 2, height: geo.size.height)
+                        eye(model.world.right, web: model.web2, width: geo.size.width / 2, height: geo.size.height)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { model.offset = .zero }
+                .onLongPressGesture { model.vr = false }
+                .ignoresSafeArea()
+            } else {
+                WebHost(web: model.web)
+                HStack {
+                    Button("Назад") { model.web.goBack() }
+                    Button("VR") { model.offset = .zero; model.vr = true }
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+            }
+        }
+        .statusBarHidden()
+        .onAppear { model.start() }
+    }
+
+    func row(_ names: [String]) -> some View {
+        HStack(spacing: 0) {
+            ForEach(names, id: \.self) { name in
+                Text(name).font(.system(size: 28, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .frame(width: 800.0 / 7, height: 90)
+                    .background(Color(white: 0.2))
+                    .border(Color.gray)
+            }
+        }
+        .foregroundColor(.white)
+        .frame(width: 800, height: 90)
+    }
+
+    func grid(_ names: [String], height: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(names, id: \.self) { name in
+                Text(name).font(.system(size: 28, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .frame(width: 800 / CGFloat(names.count), height: height)
+                    .background(Color(white: 0.15))
+                    .border(Color.gray)
+            }
+        }
+        .foregroundColor(.white)
+        .frame(width: 800, height: height)
+    }
+
+    func eye(_ camera: SCNNode, web: WKWebView, width: CGFloat, height: CGFloat) -> some View {
+        let scale = width * 0.9 / 800
+        let s = scale * model.zoom
+        let side: CGFloat = camera === model.world.left ? -1 : 1
+        return ZStack {
+            SceneView(scene: model.world.scene, pointOfView: camera, options: [.rendersContinuously])
+                .allowsHitTesting(false)
+                .onAppear { camera.camera?.fieldOfView = 2 * atan(height / (1200 * scale)) * 180 / .pi }
+
+            Group {
+                row(model.buttons)
+                    .scaleEffect(s)
+                    .offset(x: model.offset.width * scale, y: model.offset.height * scale + 250 * s)
+                row(["Меньше", "Больше", "Глаза−", "Глаза+", "Тема", "Фон", model.status])
+                    .scaleEffect(s)
+                    .offset(x: model.offset.width * scale, y: model.offset.height * scale + 340 * s)
+                row([["3D: выкл", "3D: SBS", "3D: OU"][model.mode3D], "Камера", "Окно", "Меню", "Клава", "Кино", "Руки"])
+                    .scaleEffect(s)
+                    .offset(x: model.offset.width * scale, y: model.offset.height * scale + 430 * s)
+            }
+            .opacity(model.showBar ? 1 : 0)
+
+            if model.sideOn {
+                WebHost(web: camera === model.world.left ? model.side : model.side2, fixed: true)
+                    .frame(width: 800 * s, height: 500 * s)
+                    .allowsHitTesting(false)
+                    .offset(x: model.offset.width * scale + (model.sideX - 0) * s, y: model.offset.height * scale - 45 * s)
+            }
+
+            // касания отключены: в VR кликаем взглядом
+            WebHost(web: web, fixed: true)
+                .frame(width: 800 * s, height: 500 * s)
+                .allowsHitTesting(false)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+
+            if model.menu {
+                VStack(spacing: 0) {
+                    ForEach(0..<3, id: \.self) { grid(Array(model.tiles[$0 * 4..<$0 * 4 + 4]), height: 500.0 / 3) }
+                }
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+            }
+            if model.keys {
+                VStack(spacing: 0) {
+                    grid([model.typed + "_"], height: 40)
+                    ForEach(model.keyRows.indices, id: \.self) { grid(model.keyRows[$0], height: 75) }
+                }
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale + 35 * s)
+            }
+
+            if model.game {
+                ForEach(model.balloons.indices, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: model.game == 1 ? 35 * s : 4)
+                        .fill(model.game == 1 ? Color.pink : Color.green)
+                        .frame(width: 70 * s, height: 70 * s)
+                        .offset(x: model.offset.width * scale + (model.balloons[i].x - 400) * s,
+                                y: model.offset.height * scale + (model.balloons[i].y - 295) * s)
+                }
+                Text("Очки: \(model.score)").font(.headline).foregroundColor(.white)
+                    .offset(y: -height * 0.4)
+            }
+            if let items = model.list {
+                VStack(spacing: 0) {
+                    ForEach(0..<5, id: \.self) { i in grid([i < items.count ? items[i] : "—"], height: 500.0 / 6) }
+                    grid(["Закрыть"], height: 500.0 / 6)
+                }
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+            }
+            if model.help {
+                VStack(spacing: 0) {
+                    Text("Щипок: нажать\nКулак: тащить окно\nДва пальца: листать\nЛадонь: меню\nЩипок двумя руками: размер\nБез рук: смотри 1,5 секунды\nКнопки: посмотри вниз")
+                        .font(.system(size: 34)).foregroundColor(.white)
+                        .frame(width: 800, height: 400)
+                        .background(Color.black)
+                    grid(["Понятно"], height: 100)
+                }
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+            }
+            if let box = model.target {
+                Rectangle().fill(Color.cyan.opacity(0.35))
+                    .frame(width: box.width * s, height: box.height * s)
+                    .offset(x: model.offset.width * scale + (box.midX - 400) * s,
+                            y: model.offset.height * scale + (box.midY - 295) * s)
+            }
+            if let hand = model.hand {
+                Path { path in   // луч от низа экрана к пальцу
+                    path.move(to: CGPoint(x: width / 2, y: height))
+                    path.addLine(to: CGPoint(x: width / 2 + hand.width * s, y: height / 2 + hand.height * s))
+                }.stroke(Color.orange.opacity(0.6), lineWidth: 2)
+                Circle().fill(Color.orange).frame(width: 12, height: 12)
+                    .offset(x: hand.width * s, y: hand.height * s)
+            }
+
+            Circle().fill(Color.cyan).frame(width: 8, height: 8)
+            Circle().trim(from: 0, to: model.progress)
+                .stroke(Color.cyan, lineWidth: 3).frame(width: 24, height: 24)
+        }
+        .offset(x: side * model.ipd)
+        .frame(width: width, height: height)
+        .clipped()
+    }
+}
+
+// Виртуальное пространство вокруг пользователя
+final class World {
+    let scene = SCNScene()
+    let left = SCNNode()
+    let right = SCNNode()
+    private let head = SCNNode()
+    private let neck = SCNNode()
+    let decor = SCNNode()
+
+    init() {
+        scene.background.contents = UIColor(red: 0.02, green: 0.03, blue: 0.1, alpha: 1)
+        for (camera, x) in [(left, -0.032), (right, 0.032)] {
+            camera.camera = SCNCamera()
+            camera.camera?.zFar = 200
+            camera.position.x = Float(x)
+            neck.addChildNode(camera)
+        }
+        head.addChildNode(neck)
+        scene.rootNode.addChildNode(decor)
+        scene.rootNode.addChildNode(head)
+
+        set(0)
+    }
+
+    func set(_ theme: Int) {
+        decor.childNodes.forEach { $0.removeFromParentNode() }
+        let night = UIColor(red: 0.02, green: 0.03, blue: 0.1, alpha: 1)
+        scene.background.contents = [night, .systemCyan, .darkGray, .black][theme]
+        if theme == 1 {   // пляж
+            add(SCNBox(width: 80, height: 0.01, length: 40, chamferRadius: 0), .systemYellow, 0, -1.6, 14)
+            add(SCNBox(width: 80, height: 0.01, length: 40, chamferRadius: 0), .systemBlue, 0, -1.6, -26)
+            add(SCNSphere(radius: 4), .systemOrange, 15, 14, -50)
+        }
+        if theme == 2 {   // комната с камином
+            add(SCNBox(width: 10, height: 0.01, length: 10, chamferRadius: 0), .brown, 0, -1.6, 0)
+            for (x, z, w, l) in [(0, -5, 10, 0.1), (0, 5, 10, 0.1), (-5, 0, 0.1, 10), (5, 0, 0.1, 10)] as [(Float, Float, CGFloat, CGFloat)] {
+                add(SCNBox(width: w, height: 4, length: l, chamferRadius: 0), UIColor(red: 0.3, green: 0.2, blue: 0.18, alpha: 1), x, 0.4, z)
+            }
+            add(SCNBox(width: 0.2, height: 1.4, length: 2, chamferRadius: 0), .black, 4.9, -0.9, 0)
+            for z in [-0.5, 0, 0.5] as [Float] {
+                add(SCNPyramid(width: 0.4, height: CGFloat.random(in: 0.5...0.9), length: 0.4), .systemOrange, 4.6, -1.55, z)
+            }
+        }
+        guard theme == 0 else { return }
+        // сетка на полу
+        for i in -20...20 {
+            add(SCNBox(width: 0.03, height: 0.01, length: 40, chamferRadius: 0), .systemTeal, Float(i), -1.6, 0)
+            add(SCNBox(width: 40, height: 0.01, length: 0.03, chamferRadius: 0), .systemTeal, 0, -1.6, Float(i))
+        }
+        // звёзды
+        for _ in 0..<250 {
+            let a = Float.random(in: 0..<(2 * .pi))
+            let h = Float.random(in: 0.05...1.5)
+            add(SCNSphere(radius: 0.12), .white, 60 * cos(h) * cos(a), 60 * sin(h), 60 * cos(h) * sin(a))
+        }
+        // горы по кругу
+        for i in 0..<24 {
+            let a = Float(i) / 24 * 2 * .pi
+            let tall = CGFloat.random(in: 3...9)
+            add(SCNPyramid(width: 10, height: tall, length: 10), .systemIndigo, 35 * cos(a), -1.6, 35 * sin(a))
+        }
+    }
+
+    private func add(_ shape: SCNGeometry, _ color: UIColor, _ x: Float, _ y: Float, _ z: Float) {
+        shape.firstMaterial?.diffuse.contents = color
+        shape.firstMaterial?.lightingModel = .constant
+        let node = SCNNode(geometry: shape)
+        node.position = SCNVector3(x, y, z)
+        decor.addChildNode(node)
+    }
+
+    func look(yaw: Double, pitch: Double) {
+        head.eulerAngles.y = Float(yaw)
+        neck.eulerAngles.x = Float(pitch)
+    }
+}
+
+// Задняя камера: кончики пальцев и картинка комнаты
+final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    var onFrame: ((CGPoint?, Bool, Int, CGFloat?, CGImage?) -> Void)?
+    var wantImage = false
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "hands")
+    private let context = CIContext()
+    private var ready = false
+
+    func start() {
+        AVCaptureDevice.requestAccess(for: .video) { ok in
+            guard ok else { return }
+            self.queue.async {
+                if !self.ready {
+                    guard let device = AVCaptureDevice.default(for: .video),
+                          let input = try? AVCaptureDeviceInput(device: device) else { return }
+                    let output = AVCaptureVideoDataOutput()
+                    output.alwaysDiscardsLateVideoFrames = true
+                    output.setSampleBufferDelegate(self, queue: self.queue)
+                    self.session.sessionPreset = .vga640x480
+                    self.session.addInput(input)
+                    self.session.addOutput(output)
+                    self.ready = true
+                }
+                if !self.session.isRunning { self.session.startRunning() }
+            }
+        }
+    }
+
+    func stop() { queue.async { self.session.stopRunning() } }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+        let request = VNDetectHumanHandPoseRequest()
+        request.maximumHandCount = 2
+        try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
+        var tip: CGPoint?
+        var pinch = false
+        var fingers = -1
+        if let hand = request.results?.first,
+           let index = try? hand.recognizedPoint(.indexTip), index.confidence > 0.4 {
+            tip = index.location
+            if let points = try? hand.recognizedPoints(.all), let wrist = points[.wrist] {
+                let pairs: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
+                    [(.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP)]
+                fingers = pairs.filter { a, b in
+                    guard let t = points[a], let j = points[b] else { return false }
+                    return hypot(t.x - wrist.x, t.y - wrist.y) > hypot(j.x - wrist.x, j.y - wrist.y) * 1.15
+                }.count
+            }
+            if let thumb = try? hand.recognizedPoint(.thumbTip), thumb.confidence > 0.4 {
+                pinch = hypot(index.location.x - thumb.location.x, index.location.y - thumb.location.y) < 0.06
+            }
+        }
+        var pinches: [CGPoint] = []
+        for h in request.results ?? [] {
+            if let i = try? h.recognizedPoint(.indexTip), let t = try? h.recognizedPoint(.thumbTip),
+               i.confidence > 0.4, t.confidence > 0.4, hypot(i.x - t.x, i.y - t.y) < 0.06 {
+                pinches.append(i.location)
+            }
+        }
+        let spread: CGFloat? = pinches.count == 2 ? hypot(pinches[0].x - pinches[1].x, pinches[0].y - pinches[1].y) : nil
+        var image: CGImage?
+        if wantImage {
+            let frame = CIImage(cvPixelBuffer: pixels)
+            image = context.createCGImage(frame, from: frame.extent)
+        }
+        onFrame?(tip, pinch, fingers, spread, image)
+    }
+}
