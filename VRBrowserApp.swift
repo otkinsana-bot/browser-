@@ -40,7 +40,7 @@ final class VRModel: ObservableObject {
     static let size = CGSize(width: 800, height: 500)
     let buttons = ["Назад", "Домой", "Вверх", "Вниз", "Плей", "Центр", "Экран"]
     let web = VRModel.makeWeb()      // левый глаз и звук
-    let web2 = VRModel.makeWeb()     // правый глаз, без звука
+    let web2 = VRModel.makeWeb(muted: true)     // правый глаз, без звука
     private var ticks = 0
     private var copied: URL?
     let world = World()
@@ -58,20 +58,22 @@ final class VRModel: ObservableObject {
     @Published var status = "--"
     private var dark = false
     let side = VRModel.makeWeb()    // боковое окно, левый глаз
-    let side2 = VRModel.makeWeb()   // боковое окно, правый глаз
+    let side2 = VRModel.makeWeb(muted: true)   // боковое окно, правый глаз
     @Published var sideOn = false
     @Published var mode3D = 0       // 0 выкл, 1 SBS, 2 Over-Under
     private var camera = false
     private var handsOn = false
     private var pinched = false
     private let tracker = HandTracker()
-    private var palm = 0
+    private var lost = 0
+    private var pinchStart = CGPoint.zero
+    private var dragging = false
+    private var moving = false
     @Published var sideX: CGFloat = 850
     @Published var theme = 0
     @Published var game = 0            // 1 шарики, 2 кубы
     @Published var list: [String]?     // история или закладки
     @Published var help = !UserDefaults.standard.bool(forKey: "helped")
-    private var lastSpread: CGFloat?
     @Published var balloons: [Item] = []
     @Published var score = 0
     @Published var hand: CGSize?    // палец относительно центра взгляда
@@ -120,8 +122,11 @@ final class VRModel: ObservableObject {
 
     var gaze: CGPoint { CGPoint(x: 400 - offset.width / zoom, y: 295 - offset.height / zoom) }
 
-    static func makeWeb() -> WKWebView {
+    static func makeWeb(muted: Bool = false) -> WKWebView {
         let c = WKWebViewConfiguration()
+        if muted {
+            c.userContentController.addUserScript(WKUserScript(source: "document.addEventListener('play', function(e){ e.target.muted = true }, true);", injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         c.allowsInlineMediaPlayback = true              // видео внутри страницы, а не в плеере iOS
         c.mediaTypesRequiringUserActionForPlayback = []
         c.allowsPictureInPictureMediaPlayback = false
@@ -151,8 +156,13 @@ final class VRModel: ObservableObject {
             self?.web2.evaluateJavaScript("""
             var v = document.querySelector('video');
             if (v) { v.muted = true;
-              if (\(a[0]) == 1) v.pause(); else v.play();
-              if (Math.abs(v.currentTime - \(a[1])) > 0.3) v.currentTime = \(a[1]); }
+              if (\(a[0]) == 1) { v.pause(); }
+              else {
+                if (v.paused) v.play();
+                var d = \(a[1]) - v.currentTime;
+                if (Math.abs(d) > 2 && !v.seeking && v.readyState >= 2) v.currentTime = \(a[1]);
+                v.playbackRate = Math.abs(d) > 0.2 ? (d > 0 ? 1.1 : 0.9) : 1;
+              } }
             """)
         }
     }
@@ -249,40 +259,46 @@ final class VRModel: ObservableObject {
 
     private func updateTracker() {
         tracker.wantImage = camera
-        tracker.onFrame = { [weak self] tip, pinch, fingers, spread, image in
-            Task { @MainActor in self?.handle(tip, pinch, fingers, spread, image) }
+        tracker.onFrame = { [weak self] tip, pinch, image in
+            Task { @MainActor in self?.handle(tip, pinch, image) }
         }
         if camera || handsOn { tracker.start() } else { tracker.stop() }
         if !handsOn { hand = nil }
     }
 
-    private func handle(_ tip: CGPoint?, _ pinch: Bool, _ fingers: Int, _ spread: CGFloat?, _ image: CGImage?) {
+    private func handle(_ tip: CGPoint?, _ pinch: Bool, _ image: CGImage?) {
         if camera, let image { world.scene.background.contents = image }
-        guard handsOn, vr, let tip else { hand = nil; pinched = false; return }
-        // щипок двумя руками: развести = увеличить окно
-        if let spread {
-            if let last = lastSpread, last > 0.05 { zoom = max(0.6, min(1.6, zoom * spread / last)) }
-            lastSpread = spread
-            pinched = true
+        guard handsOn, vr else { hand = nil; pinched = false; return }
+        guard let tip else {
+            lost += 1   // короткая потеря руки не сбрасывает курсор
+            if lost > 8 { hand = nil; pinched = false }
             return
         }
-        lastSpread = nil
+        lost = 0
         let target = CGSize(width: (tip.x - 0.5) * 1400, height: (0.5 - tip.y) * 1100)
-        let old = hand ?? target   // сглаживание дрожания
-        hand = CGSize(width: old.width * 0.6 + target.width * 0.4, height: old.height * 0.6 + target.height * 0.4)
+        let old = hand ?? target
+        // мелкая дрожь гасится сильнее, быстрые движения без задержки
+        let k = min(0.7, max(0.15, hypot(target.width - old.width, target.height - old.height) / 200))
+        hand = CGSize(width: old.width + (target.width - old.width) * k, height: old.height + (target.height - old.height) * k)
         let dx = (hand!.width - old.width) * zoom, dy = (hand!.height - old.height) * zoom
-        // кулак тащит окно
-        if fingers == 0 && !pinch {
-            if sideOn && pointer.x >= sideX { sideX = max(820, min(1600, sideX + dx * 2)) }
-            else { offset.width += dx * 2; offset.height += dy * 2 }
+
+        if pinch && !pinched {
+            pinchStart = pointer
+            dragging = false
+            moving = pointer.y < 0 && pointer.y > -90 && pointer.x > 200 && pointer.x < 600
         }
-        // два пальца вверх-вниз листают страницу
-        if fingers == 2 { web.evaluateJavaScript("window.scrollBy(0, \(-dy * 4))") }
-        // раскрытая ладонь открывает меню (держать секунду)
-        palm = fingers == 4 && !pinch ? palm + 1 : 0
-        if palm == 20 { menu.toggle(); keys = false }
-        // во время щипка палец смещается, поэтому жмём один раз
-        if pinch && !pinched { click(pointer) }
+        if pinch {
+            if moving {
+                offset.width += dx
+                offset.height += dy
+            } else {
+                if hypot(pointer.x - pinchStart.x, pointer.y - pinchStart.y) > 45 { dragging = true }
+                let onPage = pinchStart.y >= 0 && pinchStart.y <= 500 && !menu && !keys && !help && list == nil
+                if dragging && onPage { web.evaluateJavaScript("window.scrollBy(0, \(-dy * 2))") }
+            }
+        } else if pinched && !dragging && !moving {
+            click(pinchStart)   // клик по отпусканию щипка
+        }
         pinched = pinch
     }
 
@@ -604,7 +620,7 @@ struct VRView: View {
             }
             if model.help {
                 VStack(spacing: 0) {
-                    Text("Щипок: нажать\nКулак: тащить окно\nДва пальца: листать\nЛадонь: меню\nЩипок двумя руками: размер\nБез рук: смотри 1,5 секунды\nКнопки: посмотри вниз")
+                    Text("Щипнуть и отпустить: нажать\nЩипок и вести: листать\nЩипок за полоску сверху: тащить\nБез рук: смотри 1,5 секунды\nКнопки: посмотри вниз")
                         .font(.system(size: 34)).foregroundColor(.white)
                         .frame(width: 800, height: 400)
                         .background(Color.black)
@@ -612,6 +628,11 @@ struct VRView: View {
                 }
                 .scaleEffect(s)
                 .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+            }
+            if model.hand != nil {
+                Capsule().fill(Color.white.opacity(0.6))
+                    .frame(width: 300 * s, height: 16 * s)
+                    .offset(x: model.offset.width * scale, y: model.offset.height * scale - 335 * s)
             }
             if let box = model.target {
                 Rectangle().fill(Color.cyan.opacity(0.35))
@@ -717,7 +738,8 @@ final class World {
 
 // Задняя камера: кончики пальцев и картинка комнаты
 final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    var onFrame: ((CGPoint?, Bool, Int, CGFloat?, CGImage?) -> Void)?
+    var onFrame: ((CGPoint?, Bool, CGImage?) -> Void)?
+    private var pinching = false
     var wantImage = false
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "hands")
@@ -749,39 +771,26 @@ final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
         let request = VNDetectHumanHandPoseRequest()
-        request.maximumHandCount = 2
+        request.maximumHandCount = 1
         try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
-        var tip: CGPoint?
-        var pinch = false
-        var fingers = -1
-        if let hand = request.results?.first,
-           let index = try? hand.recognizedPoint(.indexTip), index.confidence > 0.4 {
-            tip = index.location
-            if let points = try? hand.recognizedPoints(.all), let wrist = points[.wrist] {
-                let pairs: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
-                    [(.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP)]
-                fingers = pairs.filter { a, b in
-                    guard let t = points[a], let j = points[b] else { return false }
-                    return hypot(t.x - wrist.x, t.y - wrist.y) > hypot(j.x - wrist.x, j.y - wrist.y) * 1.15
-                }.count
-            }
-            if let thumb = try? hand.recognizedPoint(.thumbTip), thumb.confidence > 0.4 {
-                pinch = hypot(index.location.x - thumb.location.x, index.location.y - thumb.location.y) < 0.06
-            }
+        var cursor: CGPoint?
+        if let hand = request.results?.first, let points = try? hand.recognizedPoints(.all),
+           let wrist = points[.wrist], let knuckle = points[.indexMCP],
+           let index = points[.indexTip], let thumb = points[.thumbTip],
+           knuckle.confidence > 0.5, index.confidence > 0.3, thumb.confidence > 0.3 {
+            cursor = knuckle.location   // сустав не смещается при щипке
+            // щипок считается относительно размера ладони, с запасом на отпускание
+            let size = hypot((knuckle.location.x - wrist.location.x) * 1.33, knuckle.location.y - wrist.location.y)
+            let gap = hypot((index.location.x - thumb.location.x) * 1.33, index.location.y - thumb.location.y)
+            pinching = gap < size * (pinching ? 0.55 : 0.3)
+        } else {
+            pinching = false
         }
-        var pinches: [CGPoint] = []
-        for h in request.results ?? [] {
-            if let i = try? h.recognizedPoint(.indexTip), let t = try? h.recognizedPoint(.thumbTip),
-               i.confidence > 0.4, t.confidence > 0.4, hypot(i.x - t.x, i.y - t.y) < 0.06 {
-                pinches.append(i.location)
-            }
-        }
-        let spread: CGFloat? = pinches.count == 2 ? hypot(pinches[0].x - pinches[1].x, pinches[0].y - pinches[1].y) : nil
         var image: CGImage?
         if wantImage {
             let frame = CIImage(cvPixelBuffer: pixels)
             image = context.createCGImage(frame, from: frame.extent)
         }
-        onFrame?(tip, pinch, fingers, spread, image)
+        onFrame?(cursor, pinching, image)
     }
 }
