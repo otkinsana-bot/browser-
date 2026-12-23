@@ -150,6 +150,15 @@ final class VRModel: ObservableObject {
               document.querySelectorAll('video').forEach(function(v){ v.setAttribute('playsinline','') })
             }).observe(document, {childList:true, subtree:true});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        c.userContentController.addUserScript(WKUserScript(source: """
+            (function(){
+              function film(){ window.webkit.messageHandlers.film && window.webkit.messageHandlers.film.postMessage(1) }
+              var v = HTMLVideoElement.prototype;
+              v.webkitEnterFullscreen = film; v.webkitEnterFullScreen = film;
+              Element.prototype.requestFullscreen = function(){ film(); return Promise.resolve() };
+              Element.prototype.webkitRequestFullscreen = film;
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         return WKWebView(frame: CGRect(origin: .zero, size: VRModel.size), configuration: c)
     }
 
@@ -252,6 +261,15 @@ final class VRModel: ObservableObject {
         }
     }
 
+    private let fullscreen = FullscreenHandler()
+
+    func toggleCinema() {
+        cinema.toggle()
+        zoom = cinema ? 1.05 : 1
+        if !camera { world.decor.isHidden = cinema }
+        applyTheme()
+    }
+
     private func applyTheme() {
         let css = dark ? "html{filter:invert(1) hue-rotate(180deg);background:#fff} img,video{filter:invert(1) hue-rotate(180deg)}" : ""
         let js = """
@@ -300,6 +318,8 @@ final class VRModel: ObservableObject {
 
     private func updateTracker() {
         tracker.wantImage = camera
+        let screen = UIScreen.main.bounds
+        tracker.aspect = max(screen.width, screen.height) / 2 / min(screen.width, screen.height)
         tracker.onFrame = { [weak self] tip, pinch, image in
             Task { @MainActor in self?.handle(tip, pinch, image) }
         }
@@ -316,7 +336,7 @@ final class VRModel: ObservableObject {
             return
         }
         lost = 0
-        let target = CGSize(width: (tip.x - 0.5) * 1400, height: (0.5 - tip.y) * 1100)
+        let target = CGSize(width: (tip.x - 0.5) * 2200, height: (0.5 - tip.y) * 1400)
         let old = hand ?? target
         // мелкая дрожь гасится сильнее, быстрые движения без задержки
         let k = min(0.7, max(0.15, hypot(target.width - old.width, target.height - old.height) / 200))
@@ -364,6 +384,8 @@ final class VRModel: ObservableObject {
 
     func start() {
         UIApplication.shared.isIdleTimerDisabled = true
+        fullscreen.action = { [weak self] in self?.toggleCinema() }
+        web.configuration.userContentController.add(fullscreen, name: "film")
         web.load(URLRequest(url: home))
         // кнопки громкости = клик взглядом
         let audio = AVAudioSession.sharedInstance()
@@ -504,10 +526,7 @@ final class VRModel: ObservableObject {
                     for w in [side, side2, extra, extra2] { w.loadHTMLString("", baseURL: nil) }
                 }
             case 6: handsOn.toggle(); updateTracker()
-            case 5:
-                cinema.toggle()
-                zoom = cinema ? 1.05 : 1; applyTheme()
-                if !camera { world.decor.isHidden = cinema }
+            case 5: toggleCinema()
             default: break
             }
             return
@@ -581,6 +600,7 @@ struct VRView: View {
                 WebHost(web: model.web)
                 HStack {
                     Button("Назад") { model.web.goBack() }
+                    Button(model.cinema ? "Свернуть" : "Во весь экран") { model.toggleCinema() }
                     Button("VR") { model.offset = .zero; model.vr = true }
                 }
                 .buttonStyle(.borderedProminent)
@@ -832,6 +852,7 @@ final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
     var onFrame: ((CGPoint?, Bool, CGImage?) -> Void)?
     private var pinching = false
     var wantImage = false
+    var aspect: CGFloat = 1.08   // ширина / высота одного глаза
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "hands")
     private let context = CIContext()
@@ -842,12 +863,12 @@ final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
             guard ok else { return }
             self.queue.async {
                 if !self.ready {
-                    guard let device = AVCaptureDevice.default(for: .video),
+                    guard let device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) ?? AVCaptureDevice.default(for: .video),
                           let input = try? AVCaptureDeviceInput(device: device) else { return }
                     let output = AVCaptureVideoDataOutput()
                     output.alwaysDiscardsLateVideoFrames = true
                     output.setSampleBufferDelegate(self, queue: self.queue)
-                    self.session.sessionPreset = .vga640x480
+                    self.session.sessionPreset = .hd1280x720
                     self.session.addInput(input)
                     self.session.addOutput(output)
                     self.ready = true
@@ -871,8 +892,8 @@ final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
            knuckle.confidence > 0.5, index.confidence > 0.3, thumb.confidence > 0.3 {
             cursor = knuckle.location   // сустав не смещается при щипке
             // щипок считается относительно размера ладони, с запасом на отпускание
-            let size = hypot((knuckle.location.x - wrist.location.x) * 1.33, knuckle.location.y - wrist.location.y)
-            let gap = hypot((index.location.x - thumb.location.x) * 1.33, index.location.y - thumb.location.y)
+            let size = hypot((knuckle.location.x - wrist.location.x) * 1.78, knuckle.location.y - wrist.location.y)
+            let gap = hypot((index.location.x - thumb.location.x) * 1.78, index.location.y - thumb.location.y)
             pinching = gap < size * (pinching ? 0.55 : 0.3)
         } else {
             pinching = false
@@ -880,8 +901,17 @@ final class HandTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         var image: CGImage?
         if wantImage {
             let frame = CIImage(cvPixelBuffer: pixels)
-            image = context.createCGImage(frame, from: frame.extent)
+            let full = frame.extent
+            let width = min(full.width, full.height * aspect)
+            image = context.createCGImage(frame, from: CGRect(x: (full.width - width) / 2, y: 0, width: width, height: full.height))
         }
         onFrame?(cursor, pinching, image)
+    }
+}
+
+final class FullscreenHandler: NSObject, WKScriptMessageHandler {
+    var action: (() -> Void)?
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        action?()
     }
 }
