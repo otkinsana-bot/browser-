@@ -60,12 +60,27 @@ final class VRModel: ObservableObject {
     let side = VRModel.makeWeb()    // боковое окно, левый глаз
     let side2 = VRModel.makeWeb(muted: true)   // боковое окно, правый глаз
     @Published var sideOn = false
+    let extra = VRModel.makeWeb()               // левое окно
+    let extra2 = VRModel.makeWeb(muted: true)
+    @Published var extraOn = false
     @Published var mode3D = 0       // 0 выкл, 1 SBS, 2 Over-Under
     private var camera = false
     private var handsOn = false
     private var pinched = false
     private let tracker = HandTracker()
     private var lost = 0
+    private var playing = false
+    private var head = CGSize.zero      // куда смотрит голова (offset — где окно)
+    private var carryStart = CGSize.zero
+    private var still = CGSize.zero
+    private var stillTicks = 0
+    private var carried = false
+    private var resizing = false
+    private var loadTicks = 0
+    private var waitTicks = 0
+    private var rightWait = false
+    @Published var loading = false
+    @Published var follow = false       // окно взято с собой
     private var pinchStart = CGPoint.zero
     private var dragging = false
     private var moving = false
@@ -150,20 +165,35 @@ final class VRModel: ObservableObject {
         }
         if ticks % 10 == 5 { applyTheme() }
         if ticks % 40 == 0 { save() }
-        guard ticks % 10 == 0 else { return }
-        web.evaluateJavaScript("(function(){var v=document.querySelector('video');return v?[v.paused?1:0,v.currentTime]:null})()") { [weak self] result, _ in
-            guard let a = result as? [Double], a.count == 2 else { return }
+        // пока хоть один глаз грузится, оба показывают «Загрузка» (не дольше 10 секунд)
+        let busy = web.isLoading || web2.isLoading
+        loadTicks = busy ? loadTicks + 1 : 0
+        loading = busy && loadTicks < 200
+        guard ticks % 5 == 0 else { return }
+        waitTicks = rightWait ? waitTicks + 5 : 0
+        let wait = loading || (rightWait && waitTicks < 200) ? 1 : 0
+        web.evaluateJavaScript("(function(w){var v=document.querySelector('video');if(!v)return null;if(w&&!v.paused){v.vrHold=true;v.pause()}if(!w&&v.vrHold){v.vrHold=false;v.play()}return [v.paused&&!v.vrHold?1:0,v.currentTime,Date.now()/1000,(v.seeking||v.readyState<3)?1:0]})(\(wait))") { [weak self] result, _ in
+            guard let a = result as? [Double], a.count == 4 else { self?.playing = false; return }
+            self?.playing = a[0] == 0
             self?.web2.evaluateJavaScript("""
-            var v = document.querySelector('video');
-            if (v) { v.muted = true;
-              if (\(a[0]) == 1) { v.pause(); }
-              else {
-                if (v.paused) v.play();
-                var d = \(a[1]) - v.currentTime;
-                if (Math.abs(d) > 2 && !v.seeking && v.readyState >= 2) v.currentTime = \(a[1]);
-                v.playbackRate = Math.abs(d) > 0.2 ? (d > 0 ? 1.1 : 0.9) : 1;
-              } }
-            """)
+            (function(){
+              var v = document.querySelector('video'); if (!v) return;
+              v.muted = true;
+              var stop = \(a[0]) == 1 || \(a[3]) == 1 || \(wait) == 1;
+              var target = \(a[1]) + (stop ? 0 : Date.now()/1000 - \(a[2]));
+              var d = target - v.currentTime;
+              var free = !v.seeking && Date.now() - (v.vrSeek || 0) > 2000;
+              if (stop) {
+                v.pause();
+                if (Math.abs(d) > 0.1 && free) { v.vrSeek = Date.now(); v.currentTime = target; }
+                return;
+              }
+              if (v.paused) v.play();
+              if (Math.abs(d) > 0.6 && free) { v.vrSeek = Date.now(); v.currentTime = target + 0.25; }
+              v.playbackRate = Math.abs(d) > 0.04 ? 1 + Math.max(-0.08, Math.min(0.08, d * 0.5)) : 1;
+            })();
+            (function(){ var v = document.querySelector('video'); return !v || v.readyState < 3 || v.seeking ? 1 : 0; })();
+            """) { ready, _ in self?.rightWait = (ready as? Int) == 1 }
         }
     }
 
@@ -232,7 +262,18 @@ final class VRModel: ObservableObject {
         web.evaluateJavaScript(js)
         web2.evaluateJavaScript(js)
         side.evaluateJavaScript(js)
+        extra.evaluateJavaScript(js)
+        extra2.evaluateJavaScript(js)
         side2.evaluateJavaScript(js + "document.querySelectorAll('video').forEach(function(v){v.muted=true});")
+        // в режиме кино видео занимает всё окно
+        let film = cinema ? "video{position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;object-fit:contain!important;background:#000!important}" : ""
+        let filmJS = """
+        var f = document.getElementById('vrfilm');
+        if (!f) { f = document.createElement('style'); f.id = 'vrfilm'; document.documentElement.appendChild(f); }
+        f.textContent = '\(film)';
+        """
+        web.evaluateJavaScript(filmJS)
+        web2.evaluateJavaScript(filmJS)
         apply3D(web, right: false)
         apply3D(web2, right: true)
     }
@@ -285,10 +326,14 @@ final class VRModel: ObservableObject {
         if pinch && !pinched {
             pinchStart = pointer
             dragging = false
-            moving = pointer.y < 0 && pointer.y > -90 && pointer.x > 200 && pointer.x < 600
+            let onBar = pointer.y < 0 && pointer.y > -90
+            moving = onBar && pointer.x >= 200 && pointer.x < 600
+            resizing = onBar && pointer.x >= 600 && pointer.x <= 800
         }
         if pinch {
-            if moving {
+            if resizing {
+                zoom = max(0.4, min(1.8, zoom + (hand!.width - old.width) / 500))
+            } else if moving {
                 offset.width += dx
                 offset.height += dy
             } else {
@@ -296,7 +341,7 @@ final class VRModel: ObservableObject {
                 let onPage = pinchStart.y >= 0 && pinchStart.y <= 500 && !menu && !keys && !help && list == nil
                 if dragging && onPage { web.evaluateJavaScript("window.scrollBy(0, \(-dy * 2))") }
             }
-        } else if pinched && !dragging && !moving {
+        } else if pinched && !dragging && !moving && !resizing {
             click(pinchStart)   // клик по отпусканию щипка
         }
         pinched = pinch
@@ -336,13 +381,17 @@ final class VRModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 let k = 600.0 / 60   // чувствительность
-                var x = self.offset.width + r.x * k
                 let half = 600 * Double.pi   // полный круг 360°
-                if x > half { x -= 2 * half }
-                if x < -half { x += 2 * half }
-                self.offset.width = x
-                self.offset.height = min(800, max(-800, self.offset.height - r.y * k))
-                self.world.look(yaw: self.offset.width / 600, pitch: self.offset.height / 600)
+                func wrap(_ v: CGFloat) -> CGFloat { v > half ? v - 2 * half : (v < -half ? v + 2 * half : v) }
+                let dx = r.x * k
+                let pitch = min(800, max(-800, self.head.height - r.y * k))
+                let dy = pitch - self.head.height
+                self.head = CGSize(width: wrap(self.head.width + dx), height: pitch)
+                // оставленное окно стоит на месте, взятое едет вместе с головой
+                if !self.follow {
+                    self.offset = CGSize(width: wrap(self.offset.width + dx), height: self.offset.height + dy)
+                }
+                self.world.look(yaw: self.head.width / 600, pitch: self.head.height / 600)
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -353,6 +402,14 @@ final class VRModel: ObservableObject {
     private func tick() {
         guard vr else { progress = 0; fired = true; return }
         sync()
+        if follow {
+            if hypot(head.width - carryStart.width, head.height - carryStart.height) > 100 { carried = true }
+            if hypot(head.width - still.width, head.height - still.height) > 20 { still = head; stillTicks = 0 }
+            stillTicks += 1
+            if carried && stillTicks > 40 { follow = false }
+            progress = 0
+            return
+        }
         if game > 0 {
             balloons = balloons.map { Item(x: $0.x, y: game == 1 ? $0.y - 6 : $0.y, age: $0.age + 1) }
                 .filter { $0.y > 0 && (game == 1 || $0.age < 60) }
@@ -370,18 +427,31 @@ final class VRModel: ObservableObject {
         if hypot(p.x - anchor.x, p.y - anchor.y) > 30 {
             anchor = p; progress = 0; fired = false
         } else if !fired {
-            progress += 0.05 / 1.5
+            // пока идёт видео, взгляд не трогает страницу (только кнопки)
+            if playing && p.y >= 0 && p.y <= 500 && !menu && !keys && !help && list == nil { progress = 0; return }
+            progress += 0.05 / 2
             if progress >= 1 { click(p); fired = true; progress = 0 }
         }
     }
 
     private func click(_ p: CGPoint) {
+        if follow { follow = false; return }
+        if p.y < 0 && p.y > -90 && p.x >= 0 && p.x < 200 {
+            follow = true; carried = false; carryStart = head; still = head; stillTicks = 0
+            return
+        }
         AudioServicesPlaySystemSound(1104)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if sideOn && p.x >= sideX && p.x <= sideX + 800 && p.y >= 0 && p.y <= 500 {
             let js = "var e=document.elementFromPoint(\((p.x - sideX) / 800)*innerWidth, \(p.y / 500)*innerHeight); if(e){e.focus();e.click();}"
             side.evaluateJavaScript(js)
             side2.evaluateJavaScript(js)
+            return
+        }
+        if extraOn && p.x >= -850 && p.x <= -50 && p.y >= 0 && p.y <= 500 {
+            let js = "var e=document.elementFromPoint(\((p.x + 850) / 800)*innerWidth, \(p.y / 500)*innerHeight); if(e){e.focus();e.click();}"
+            extra.evaluateJavaScript(js)
+            extra2.evaluateJavaScript(js)
             return
         }
         guard p.x >= 0, p.x <= 800, p.y >= 0, p.y <= 770 else { return }
@@ -421,21 +491,22 @@ final class VRModel: ObservableObject {
             switch cell {
             case 0: mode3D = (mode3D + 1) % 3; applyTheme()
             case 1: toggleCamera()
-            case 2:
-                sideOn.toggle()
-                if sideOn, let url = web.url {
-                    side.load(URLRequest(url: url))
-                    side2.load(URLRequest(url: url))
+            case 2:   // одно окно справа, второе слева, потом закрыть оба
+                guard let url = web.url else { break }
+                if !sideOn {
+                    sideOn = true
+                    side.load(URLRequest(url: url)); side2.load(URLRequest(url: url))
+                } else if !extraOn {
+                    extraOn = true
+                    extra.load(URLRequest(url: url)); extra2.load(URLRequest(url: url))
                 } else {
-                    side.loadHTMLString("", baseURL: nil)
-                    side2.loadHTMLString("", baseURL: nil)
+                    sideOn = false; extraOn = false
+                    for w in [side, side2, extra, extra2] { w.loadHTMLString("", baseURL: nil) }
                 }
-            case 3: menu.toggle(); keys = false
-            case 4: keys.toggle(); menu = false
             case 6: handsOn.toggle(); updateTracker()
             case 5:
                 cinema.toggle()
-                zoom = cinema ? 1.6 : 1
+                zoom = cinema ? 1.05 : 1; applyTheme()
                 if !camera { world.decor.isHidden = cinema }
             default: break
             }
@@ -443,8 +514,8 @@ final class VRModel: ObservableObject {
         }
         if p.y > 590 {
             switch cell {
-            case 0: zoom = max(0.6, zoom - 0.1)
-            case 1: zoom = min(1.6, zoom + 0.1)
+            case 0: zoom = max(0.4, zoom - 0.1)
+            case 1: zoom = min(1.8, zoom + 0.1)
             case 2: ipd = max(-30, ipd - 4)
             case 3: ipd = min(30, ipd + 4)
             case 4: dark.toggle(); applyTheme()
@@ -534,12 +605,18 @@ struct VRView: View {
         .frame(width: 800, height: 90)
     }
 
+    func cellWidth(_ name: String, _ count: Int) -> CGFloat {
+        if name == "═══" { return 400 }
+        if name == "Взять" || name == "Несу…" || name == "⤡ Размер" { return 200 }
+        return 800 / CGFloat(count)
+    }
+
     func grid(_ names: [String], height: CGFloat) -> some View {
         HStack(spacing: 0) {
             ForEach(names, id: \.self) { name in
                 Text(name).font(.system(size: 28, weight: .bold))
                     .lineLimit(1).minimumScaleFactor(0.5)
-                    .frame(width: 800 / CGFloat(names.count), height: height)
+                    .frame(width: cellWidth(name, names.count), height: height)
                     .background(Color(white: 0.15))
                     .border(Color.gray)
             }
@@ -575,6 +652,21 @@ struct VRView: View {
                     .frame(width: 800 * s, height: 500 * s)
                     .allowsHitTesting(false)
                     .offset(x: model.offset.width * scale + (model.sideX - 0) * s, y: model.offset.height * scale - 45 * s)
+            }
+
+            if model.extraOn {
+                WebHost(web: camera === model.world.left ? model.extra : model.extra2, fixed: true)
+                    .frame(width: 800 * s, height: 500 * s)
+                    .allowsHitTesting(false)
+                    .offset(x: model.offset.width * scale - 850 * s, y: model.offset.height * scale - 45 * s)
+            }
+
+            if model.loading {
+                Text("Загрузка…").font(.headline).foregroundColor(.white)
+                    .frame(width: 800 * s, height: 500 * s)
+                    .background(Color.black)
+                    .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
+                    .zIndex(1)
             }
 
             // касания отключены: в VR кликаем взглядом
@@ -629,11 +721,10 @@ struct VRView: View {
                 .scaleEffect(s)
                 .offset(x: model.offset.width * scale, y: model.offset.height * scale - 45 * s)
             }
-            if model.hand != nil {
-                Capsule().fill(Color.white.opacity(0.6))
-                    .frame(width: 300 * s, height: 16 * s)
-                    .offset(x: model.offset.width * scale, y: model.offset.height * scale - 335 * s)
-            }
+            grid([model.follow ? "Несу…" : "Взять", "═══", "⤡ Размер"], height: 70)
+                .scaleEffect(s)
+                .offset(x: model.offset.width * scale, y: model.offset.height * scale - 335 * s)
+                .opacity(model.cinema && model.pointer.y >= 0 ? 0 : 0.85)
             if let box = model.target {
                 Rectangle().fill(Color.cyan.opacity(0.35))
                     .frame(width: box.width * s, height: box.height * s)
